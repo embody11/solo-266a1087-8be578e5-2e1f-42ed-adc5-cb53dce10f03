@@ -56,6 +56,14 @@
   pre.out { background:#0f172a; border:1px solid var(--line); border-radius:8px; padding:10px;
             font-size:12px; max-height:220px; overflow:auto; white-space:pre-wrap; margin:0; }
   .hint { color:var(--muted); font-size:12px; margin:4px 0 10px; }
+  .snap-grid { display:grid; grid-template-columns: repeat(auto-fit, minmax(380px, 1fr)); gap:16px; }
+  .snap-status { font-size:14px; font-weight:600; margin:6px 0 8px; min-height:22px; }
+  .snap-meta { margin-top:6px; }
+  .snap-meta .k { white-space:nowrap; }
+  .etag-line { font-family: ui-monospace, Menlo, Consolas, monospace; font-size:11.5px;
+               word-break: break-all; color:var(--blue); }
+  .tag.cond { background:rgba(148,163,184,.18); color:var(--muted); }
+  .snap-history td { font-size:12px; }
 </style>
 </head>
 <body>
@@ -111,7 +119,60 @@
   </section>
 
   <section class="card wide">
-    <h2>④ 切流状态与逐笔答复版本</h2>
+    <h2>④ 快照查件 · 仅在轨迹快照改变时下载正文（ETag / If-None-Match）</h2>
+    <div class="snap-grid">
+      <div>
+        <div class="row">
+          <label>单号 <input type="text" id="snapTn" value="SNAP-WEB-001" style="width:170px" /></label>
+          <label class="hint" style="margin:0; display:flex; align-items:center; gap:4px">
+            <input type="checkbox" id="snapCarry" checked /> 携上次标签
+          </label>
+          <label>更新目标
+            <select id="updTarget">
+              <option value="both">v1+v2（推荐）</option>
+              <option value="v1">仅 v1</option>
+              <option value="v2">仅 v2</option>
+            </select>
+          </label>
+        </div>
+        <div class="row">
+          <button class="btn-primary" id="btnSnapQuery">查询快照（自动带标签）</button>
+          <button class="btn-gray" id="btnSnapFresh">不带标签重查</button>
+          <button class="btn-gray" id="btnSnapClear">清除本机标签</button>
+        </div>
+        <div class="row">
+          <input type="text" id="updLoc" placeholder="新轨迹地点（可选）" style="width:170px" />
+          <input type="text" id="updDesc" value="网点上报：包裹到达新分拣口" style="width:250px" />
+          <button class="btn-green" id="btnSnapUpdate">更新样例轨迹并查件</button>
+          <button class="btn-danger" id="btnSnapReset" style="background:#b45309">重置轨迹</button>
+        </div>
+        <div class="hint">
+          标签按单号保存在本浏览器 localStorage（模拟网点程序本地缓存）；网关不缓存快照正文，
+          即使网关重启，凭旧标签仍可由上游条件查询正确判定 304。上游两版/不同单号的标签可能重号，
+          网关 ETag 已带「版本+单号」命名空间。
+        </div>
+        <div id="snapStatus" class="snap-status">尚未查询。输入单号后点击「查询快照」。</div>
+        <div class="kv snap-meta" id="snapMeta"></div>
+      </div>
+      <div>
+        <div class="hint">快照正文（200 时为本次新下载；304 时不下载，沿用左侧缓存正文）</div>
+        <pre class="out" id="snapBody" style="max-height:330px">尚未获取正文…</pre>
+      </div>
+    </div>
+    <div class="hint" style="margin-top:12px">本页快照请求记录（下行状态 / 各上游尝试状态 / 答复版本）</div>
+    <div class="table-wrap" style="max-height:190px">
+      <table class="snap-history">
+        <thead><tr>
+          <th>时间</th><th>单号</th><th>下行</th><th>上游尝试（版本→状态，?=条件）</th>
+          <th>答复版本</th><th>网关 ETag</th>
+        </tr></thead>
+        <tbody id="snapHistoryTbody"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="card wide">
+    <h2>⑤ 切流状态与逐笔答复版本</h2>
     <div class="table-wrap">
       <table>
         <thead><tr>
@@ -124,7 +185,7 @@
   </section>
 
   <section class="card wide">
-    <h2>⑤ 事件流</h2>
+    <h2>⑥ 事件流</h2>
     <div id="eventList"></div>
   </section>
 </main>
@@ -169,14 +230,21 @@ function render(snap) {
   $('queryTbody').innerHTML = (snap.recent_queries || []).map(q => {
     const stale = q.detail.startsWith('stale_round_ignored');
     const resClass = stale ? 'stale' : q.outcome;
-    const resText = stale ? '旧轮迟到(忽略)' : ({success:'新版成功', fallback:'回落旧版(计失败)', old_direct:'直接旧版'})[q.outcome];
+    let resText = stale ? '旧轮迟到(忽略)' : ({success:'新版成功', fallback:'回落旧版(计失败)', old_direct:'直接旧版'})[q.outcome];
+    if (!stale && q.kind === 'snapshot') {
+      resText += q.http_status === 304 ? ' · 快照304' : ' · 快照200';
+    }
+    const httpCls = q.http_status === 304 ? 'success' : (q.http_status >= 500 ? 'fallback' : '');
+    const httpText = q.kind === 'snapshot'
+      ? `${q.http_status}${q.upstream_status && q.upstream_status !== q.http_status ? `/上游${q.upstream_status}` : ''}`
+      : q.http_status;
     return `<tr>
       <td>${q.seq}</td><td>${fmtTime(q.at)}</td><td>${q.round_id ?? '-'}</td>
       <td>${q.tracking_no}</td>
       <td><span class="tag ${q.target}">${q.target}</span></td>
       <td><span class="tag ${q.answered_by}">${q.answered_by}</span>${q.fallback ? ' <span class="tag fallback">fallback</span>' : ''}</td>
       <td><span class="tag ${resClass}">${resText}</span></td>
-      <td>${q.http_status}</td><td>${q.elapsed_ms}</td><td>${q.detail}</td>
+      <td><span class="tag ${httpCls}">${httpText}</span></td><td>${q.elapsed_ms}</td><td>${q.detail}</td>
     </tr>`;
   }).join('');
 
@@ -255,6 +323,177 @@ $('btnBatch').onclick = async () => {
     results.map(r => JSON.stringify(r)).join('\n');
   refresh();
 };
+
+// ---------------- ④ 快照查件（ETag 条件请求） ----------------
+const SNAP_CACHE_PREFIX = 'parcel-snapshot-v1:';
+const snapHistory = [];
+
+function snapCacheKey(tn) { return SNAP_CACHE_PREFIX + tn; }
+function loadSnapCache(tn) {
+  try { return JSON.parse(localStorage.getItem(snapCacheKey(tn)) || 'null'); }
+  catch (e) { return null; }
+}
+function saveSnapCache(tn, data) {
+  try { localStorage.setItem(snapCacheKey(tn), JSON.stringify(data)); } catch (e) { /* 隐私模式等场景忽略 */ }
+}
+function clearSnapCache(tn) {
+  try { localStorage.removeItem(snapCacheKey(tn)); } catch (e) { /* ignore */ }
+}
+function parseAttempts(header) {
+  try { return JSON.parse(header || '[]'); } catch (e) { return []; }
+}
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c =>
+    ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' }[c]));
+}
+
+function renderSnapMeta(m) {
+  const chips = m.attempts.map(a => {
+    const cls = a.status === 304 ? 'success' : (a.status >= 500 ? 'fallback' : (a.version === 'v2' ? 'v2' : 'v1'));
+    return `<span class="tag ${cls}">${esc(a.version)}→${a.status}${a.conditional ? ' 条件' : ''}</span>`;
+  }).join(' ');
+  $('snapMeta').innerHTML = `
+    <span class="k">下行状态</span><span><b>${m.down === 304 ? '304 Not Modified' : m.down}</b>（墙钟 ${m.wall}ms）</span>
+    <span class="k">灰度首选</span><span><span class="tag ${m.target}">${esc(m.target)}</span></span>
+    <span class="k">实际答复版本</span><span><span class="tag ${m.answeredBy}">${esc(m.answeredBy)}</span>${m.fallback ? ' <span class="tag fallback">发生回落</span>' : ''}</span>
+    <span class="k">最终上游状态</span><span>${esc(m.upstreamStatus)}</span>
+    <span class="k">上下游尝试</span><span>${chips || '-'}</span>
+    <span class="k">轮次</span><span>${esc(m.roundId)}</span>
+    <span class="k">本次携带标签</span><span class="etag-line">${m.sentTag ? esc(m.sentTag) : '（无，无条件查询）'}</span>
+    <span class="k">网关 ETag</span><span class="etag-line">${esc(m.etag || '-')}</span>
+    <span class="k">上游 ETag</span><span class="etag-line">${esc(m.upstreamEtag || '-')}</span>`;
+}
+
+function renderSnapHistory() {
+  $('snapHistoryTbody').innerHTML = snapHistory.map(m => `<tr>
+    <td>${new Date(m.at).toLocaleTimeString('zh-CN', { hour12:false })}</td>
+    <td>${esc(m.tn)}</td>
+    <td><span class="tag ${m.down === 304 ? 'success' : 'v2'}">${m.down}</span></td>
+    <td>${m.attempts.map(a => `${esc(a.version)}:${a.status}${a.conditional ? '?' : ''}`).join(' → ') || '-'}</td>
+    <td><span class="tag ${m.answeredBy}">${esc(m.answeredBy)}</span>${m.fallback ? ' <span class="tag fallback">fb</span>' : ''}</td>
+    <td style="max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc((m.etag || '').slice(0, 48))}</td>
+  </tr>`).join('') || '<tr><td colspan="6" class="hint">暂无快照请求</td></tr>';
+}
+
+async function snapQuery(useTag) {
+  const tn = $('snapTn').value.trim();
+  if (!tn) { alert('请输入包裹单号'); return; }
+  const cache = loadSnapCache(tn) || {};
+  const headers = {};
+  let sentTag = null;
+  if (useTag && $('snapCarry').checked && cache.tag) {
+    headers['If-None-Match'] = cache.tag;
+    sentTag = cache.tag;
+  }
+  $('snapStatus').textContent = sentTag ? '携带上次标签查询中…' : '无条件查询中…';
+  const t0 = performance.now();
+  let resp;
+  try {
+    resp = await fetch(`/snapshot?tracking_no=${encodeURIComponent(tn)}`, { headers });
+  } catch (e) {
+    $('snapStatus').innerHTML = `<span style="color:var(--red)">请求失败：${esc(String(e))}</span>`;
+    return;
+  }
+  const wall = Math.round(performance.now() - t0);
+  const etag = resp.headers.get('etag') || '';
+  const attempts = parseAttempts(resp.headers.get('x-attempts'));
+  const meta = {
+    tn, at: Date.now(), wall, down: resp.status,
+    target: resp.headers.get('x-target') || '-',
+    answeredBy: resp.headers.get('x-answered-by') || '-',
+    fallback: resp.headers.get('x-fallback') === 'true',
+    upstreamStatus: resp.headers.get('x-upstream-status') || '-',
+    upstreamEtag: resp.headers.get('x-upstream-etag') || '',
+    roundId: resp.headers.get('x-round-id') || '-',
+    sentTag, etag, attempts,
+  };
+
+  if (resp.status === 304) {
+    // 304 无正文：继续展示本地缓存的上次正文（网点程序本地保留快照）
+    if (cache.body) {
+      $('snapBody').textContent = JSON.stringify(cache.body, null, 2);
+    }
+    $('snapStatus').innerHTML =
+      '<span class="tag success">304 Not Modified</span> 快照未变化，上游正文未下载'
+      + (meta.fallback ? '（注意：本次首选新版失败后由旧版条件命中，灰度仍计新版失败）' : '');
+  } else if (resp.ok) {
+    const body = await resp.json();
+    cache.tag = etag || body.etag || null;
+    cache.body = body;
+    saveSnapCache(tn, cache);
+    $('snapBody').textContent = JSON.stringify(body, null, 2);
+    $('snapStatus').innerHTML =
+      '<span class="tag v2">200 OK · 完整正文</span> 已下载新快照正文并更新本地标签';
+  } else {
+    const txt = await resp.text().catch(() => '');
+    $('snapStatus').innerHTML =
+      `<span style="color:var(--red)">HTTP ${resp.status}：${esc(txt.slice(0, 240))}</span>`;
+  }
+
+  renderSnapMeta(meta);
+  snapHistory.unshift(meta);
+  if (snapHistory.length > 12) snapHistory.pop();
+  renderSnapHistory();
+  refresh();
+}
+
+function restoreSnapCacheView() {
+  const tn = $('snapTn').value.trim();
+  const cache = loadSnapCache(tn);
+  if (cache && cache.body) {
+    $('snapBody').textContent = JSON.stringify(cache.body, null, 2);
+    $('snapStatus').innerHTML =
+      `<span class="tag cond">已恢复本机缓存</span> 该单号上次标签：<span class="etag-line">${esc((cache.tag || '').slice(0, 72))}…</span>`;
+  }
+}
+
+$('btnSnapQuery').onclick = () => snapQuery(true);
+$('btnSnapFresh').onclick = () => snapQuery(false);
+$('btnSnapClear').onclick = () => {
+  const tn = $('snapTn').value.trim();
+  clearSnapCache(tn);
+  $('snapBody').textContent = '本地标签与正文缓存已清除。';
+  $('snapMeta').innerHTML = '';
+  $('snapStatus').textContent = '已清除该单号的本机标签，下次查询将不带 If-None-Match。';
+};
+$('snapTn').addEventListener('change', restoreSnapCacheView);
+
+$('btnSnapUpdate').onclick = async () => {
+  const tn = $('snapTn').value.trim();
+  const desc = $('updDesc').value.trim();
+  const location = $('updLoc').value.trim();
+  if (!tn) { alert('请输入包裹单号'); return; }
+  if (!desc) { alert('请填写新轨迹描述'); return; }
+  $('snapStatus').textContent = '正在更新样例轨迹…';
+  try {
+    await api('/api/snapshot/update', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ tracking_no: tn, desc, location: location || null, target: $('updTarget').value })
+    });
+    $('snapStatus').textContent = '样例轨迹已更新，携上次标签重新查件…';
+    await snapQuery(true);
+  } catch (e) {
+    $('snapStatus').innerHTML = `<span style="color:var(--red)">轨迹更新失败：${esc(e.message)}</span>`;
+  }
+};
+
+$('btnSnapReset').onclick = async () => {
+  const tn = $('snapTn').value.trim();
+  if (!tn) { alert('请输入包裹单号'); return; }
+  if (!confirm(`确认把单号 ${tn} 在所选版本（默认 v1+v2）的轨迹重置为初始样例？`)) return;
+  try {
+    await api('/api/snapshot/reset', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ tracking_no: tn, target: $('updTarget').value })
+    });
+    clearSnapCache(tn);
+    await snapQuery(false);
+  } catch (e) {
+    $('snapStatus').innerHTML = `<span style="color:var(--red)">重置失败：${esc(e.message)}</span>`;
+  }
+};
+
+restoreSnapCacheView();
 
 setInterval(() => { if ($('autoRefresh').checked) refresh(); }, 2000);
 refresh();

@@ -51,10 +51,14 @@ class QueryRecord:
     answered_by: str             # 最终答复版本 v1/v2
     fallback: bool               # 是否发生 v2->v1 回落
     outcome: str                 # success / fallback / old_direct
-    http_status: int
+    http_status: int             # 网关对客户端的 HTTP 状态（/track 恒 200；/snapshot 可为 304）
     elapsed_ms: int
     detail: str
     at: float = field(default_factory=time.time)
+    kind: str = "track"          # track（旧统一入口）/ snapshot（条件快照入口）
+    upstream_status: Optional[int] = None  # 最终答复上游返回的 HTTP 状态（200/304/...）
+    conditional: bool = False    # 本次是否向上游发送了 If-None-Match
+    etag_hit: bool = False       # 上游是否以 304 命中条件标签
 
 
 class GrayState:
@@ -150,8 +154,17 @@ class GrayState:
         http_status: int,
         elapsed_ms: int,
         detail: str,
+        kind: str = "track",
+        upstream_status: Optional[int] = None,
+        conditional: bool = False,
+        etag_hit: bool = False,
     ) -> None:
-        """登记一笔查询结果；同时推进状态机。"""
+        """登记一笔查询结果；同时推进状态机。
+
+        ``http_status`` 是网关给客户端的状态（快照命中为 304）；
+        灰度成败只由 target/answered_by/fallback 决定，因此
+        “新版回 304”记成功、“新版失败后旧版回 304”仍记一次失败。
+        """
         async with self._lock:
             r = self.round
             current_id = r.round_id if r else None
@@ -175,6 +188,10 @@ class GrayState:
                 http_status=http_status,
                 elapsed_ms=elapsed_ms,
                 detail=("stale_round_ignored " if stale else "") + detail,
+                kind=kind,
+                upstream_status=upstream_status,
+                conditional=conditional,
+                etag_hit=etag_hit,
             )
             self.records.appendleft(rec)
 
